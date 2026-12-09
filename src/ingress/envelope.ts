@@ -3,6 +3,12 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { id, LIMIT_QUANTITY, LIMIT_TIME, numeric } from "../book/catalog.js";
 import { encodeRow, sha256, TapeDecoder, type ByteSpan, type TapeEvent } from "./delimited.js";
+import {
+  LengthFrameDecoder,
+  SEMICOLON_FORMAT,
+  sniffWireFormat,
+  type WireFormat,
+} from "./segments.js";
 
 export interface SourceSpan extends ByteSpan {
   file: string;
@@ -29,6 +35,8 @@ export interface Header {
 export interface Envelope {
   header: Header | null;
   file: string;
+  /** Wire encoding actually detected for this read-only original. */
+  format: WireFormat;
   digest: string;
   bytes: number;
   records: Operation[];
@@ -91,7 +99,9 @@ export class EnvelopeReader {
   private sourceHash = createHash("sha256");
   private readonly records: Operation[] = [];
   private readonly faults: Envelope["faults"] = [];
-  private readonly parser: TapeDecoder;
+  private parser: TapeDecoder | LengthFrameDecoder | null = null;
+  private sniffPrefix = Buffer.alloc(0);
+  private format: WireFormat | null = null;
   private header: Header | null = null;
   private footer = false;
   private physicalRows = 0;
@@ -100,7 +110,15 @@ export class EnvelopeReader {
   private output: Envelope | undefined;
 
   constructor(private readonly file: string) {
-    this.parser = new TapeDecoder(event => this.accept(event));
+    // The wire format is decided from the leading bytes so a single reader accepts
+    // both the legacy semicolon text and the new length-segment framing.
+  }
+
+  private activate(format: WireFormat): void {
+    this.format = format;
+    this.parser = format === "length"
+      ? new LengthFrameDecoder(event => this.accept(event))
+      : new TapeDecoder(event => this.accept(event));
   }
 
   private fault(code: string, source: SourceSpan | null, message?: string): void {
@@ -167,16 +185,37 @@ export class EnvelopeReader {
     if (this.output) {
       throw new Error("envelope already closed");
     }
-    this.parser.push(bytes);
     this.sourceHash.update(bytes);
     this.size += bytes.length;
+    if (this.parser) {
+      this.parser.push(bytes);
+      return;
+    }
+    this.sniffPrefix = Buffer.concat([this.sniffPrefix, Buffer.from(bytes)]);
+    const decision = sniffWireFormat(this.sniffPrefix);
+    if (decision === "pending") {
+      return;
+    }
+    this.activate(decision);
+    const prefix = this.sniffPrefix;
+    this.sniffPrefix = Buffer.alloc(0);
+    this.parser!.push(prefix);
   }
 
   finish(): Envelope {
     if (this.output) {
       return this.output;
     }
-    this.parser.finish();
+    if (!this.parser) {
+      // Empty input or a prefix that never reached a format decision: keep the
+      // historical semicolon diagnosis (missing header/end) for such bytes.
+      this.activate(SEMICOLON_FORMAT);
+      if (this.sniffPrefix.length > 0) {
+        this.parser!.push(this.sniffPrefix);
+      }
+      this.sniffPrefix = Buffer.alloc(0);
+    }
+    this.parser!.finish();
     if (!this.header) {
       this.fault("missing_header", null);
     }
@@ -186,6 +225,7 @@ export class EnvelopeReader {
     this.output = {
       header: this.header,
       file: this.file,
+      format: this.format ?? SEMICOLON_FORMAT,
       digest: this.sourceHash.digest("hex"),
       bytes: this.size,
       records: this.records,

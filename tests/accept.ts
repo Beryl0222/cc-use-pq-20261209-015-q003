@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { amber, birch, cedar, drop, terms } from "./fixtures.js";
+import { amber, bid, birch, cedar, drop, terms } from "./fixtures.js";
 
 const cli = fileURLToPath(new URL("../src/cli.js", import.meta.url));
 const temp = await mkdtemp(join(tmpdir(), "tender-integration-"));
@@ -25,12 +25,16 @@ async function json(name: string, payload: unknown) {
   return file;
 }
 
-async function written(label: string, dealer: string, records: string[][], envelope = "Batch") {
+async function written(
+  label: string, dealer: string, records: string[][], envelope = "Batch",
+  format: "semicolon" | "length" = "semicolon",
+) {
   const path = join(temp, label + ".tape");
   const fixture = await json(label, {
     header: { tender: "demo", dealer, envelope },
     records,
     crlf: dealer === "Amber",
+    ...(format === "length" ? { format } : {}),
   });
   const result = invoke(0, "pack", "--fixture", fixture, "--out", path);
   assert.equal(result.bytes, (await stat(path)).size);
@@ -87,6 +91,91 @@ try {
   const clash = await json("clash", confirmations);
   assert.equal(invoke(3, "check-confirmations", ...args, "--confirmations", clash).matched, 2);
 
+  // 分开值守的两种录入工具：旧台席回送分号文本，新台席回送带长度的分段字段。
+  const dualRows = [
+    bid("dual", 1, "Short", 45, 50, 70, '双格式;备注"同"\n行'),
+    bid("dual", 2, "Short", 40, 50, 80),
+  ];
+  const dualOld = await written("DualAlpha", "Amber", dualRows, "DualEnv", "semicolon");
+  const dualNew = await written("DualBeta", "Amber", dualRows, "DualEnv", "length");
+  const dualArgs = ["--terms", rules,
+    "--tape", dualOld.label + "=" + dualOld.path,
+    "--tape", dualNew.label + "=" + dualNew.path];
+  const dualWhole = invoke(0, "replay", ...dualArgs);
+  const dualByByte = invoke(0, "replay", ...dualArgs, "--width", "1");
+  assert.deepEqual(dualByByte, dualWhole);
+  assert.equal(dualWhole.ready, true);
+  assert.equal(invoke(0, "compare", ...dualArgs, "--widths", "1,2,7,64,4096").same, true);
+  assert.deepEqual(dualWhole.book.envelopes.map((e: { file: string; format: string; state: string;
+    representation: string; copyOf: string | null }) =>
+    [e.file, e.format, e.state, e.representation, e.copyOf]), [
+    ["DualAlpha", "semicolon", "accepted", "primary", null],
+    ["DualBeta", "length", "duplicate", "format_copy", "DualAlpha"],
+  ]);
+  assert.equal(dualWhole.book.active.filter((a: { id: string }) => a.id === "dual").length, 1);
+  assert.equal(dualWhole.book.active.find((a: { id: string }) => a.id === "dual")!.source.file, "DualAlpha");
+
+  // 旧客户保持原分号格式的签发/核对入口与结果。
+  const dualReceiptPath = join(temp, "dual-signed.json");
+  const dualStamped = invoke(0, "issue", "--terms", rules,
+    "--tape", dualOld.label + "=" + dualOld.path, "--width", "7", "--out", dualReceiptPath);
+  assert.equal(JSON.parse(await readFile(dualReceiptPath, "utf8")).sha256, dualStamped.sha256);
+  assert.deepEqual(invoke(0, "verify", "--terms", rules,
+    "--tape", dualOld.label + "=" + dualOld.path, "--width", "3", "--receipt", dualReceiptPath),
+    { valid: true, differences: [] });
+
+  // 审计回查：可核对表示、当时签发的原字节、与后来格式副本的关系。
+  const traced = invoke(0, "trace", ...dualArgs, "--width", "1", "--bid", "dual", "--dealer", "Amber",
+    "--receipt", dualReceiptPath);
+  assert.equal(traced.pendingVerification, false);
+  assert.equal(traced.summary.equivalentPairs, 1);
+  const traceQuote = traced.quotes[0];
+  assert.equal(traceQuote.signing.label, "DualAlpha");
+  assert.equal(traceQuote.signing.format, "semicolon");
+  assert.deepEqual(traceQuote.occurrences.map((o: { label: string; format: string; fate: string }) =>
+    [o.label, o.format, o.fate]), [
+    ["DualAlpha", "semicolon", "applied"],
+    ["DualBeta", "length", "deduped_copy"],
+    ["DualAlpha", "semicolon", "signing_active"],
+    ["DualBeta", "length", "deduped_copy"],
+  ]);
+  assert.equal(traced.receipt.receiptShaValid, true);
+  assert.equal(traced.receipt.originReplacementProven, false);
+  assert.deepEqual(traced.receipt.equivalentOtherFormatCopies, [
+    { label: "DualBeta", format: "length", copyOf: "DualAlpha" },
+  ]);
+  assert.equal(traced.receipt.evidence[0].diskOk, true);
+  assert.match(traced.receipt.conclusion, /不能证明签发原件被替换/);
+  const traceOut = join(temp, "trace-report.json");
+  invoke(0, "trace", ...dualArgs, "--receipt", dualReceiptPath, "--out", traceOut);
+  assert.equal(JSON.parse(await readFile(traceOut, "utf8")).tender, "demo");
+
+  // 新格式中某个可影响投标的字段被改：同号两份都待核、拒绝签发；
+  // 旧回执不能因为另一种格式的文件被收存就证明原件换过。
+  const changedRows = [
+    bid("dual", 1, "Short", 45, 50, 70, '双格式;备注"同"\n行'),
+    bid("dual", 2, "Short", 41, 50, 80),
+  ];
+  const dualChanged = await written("DualGamma", "Amber", changedRows, "DualEnv", "length");
+  const conflictArgs = ["--terms", rules,
+    "--tape", dualOld.label + "=" + dualOld.path,
+    "--tape", dualChanged.label + "=" + dualChanged.path];
+  const conflicted = invoke(0, "replay", ...conflictArgs, "--width", "2");
+  assert.equal(conflicted.ready, false);
+  assert.deepEqual(conflicted.book.envelopes.map((e: { file: string; state: string }) => [e.file, e.state]), [
+    ["DualAlpha", "conflicted"],
+    ["DualGamma", "conflicted"],
+  ]);
+  assert.equal(conflicted.lineage.pendingVerification, true);
+  assert.deepEqual(conflicted.lineage.groups[0].divergentFields, ["units"]);
+  assert.match(invoke(2, "issue", ...conflictArgs, "--out", join(temp, "dual-conflict.json")).error, /incomplete/);
+  const conflictTrace = invoke(0, "trace", ...conflictArgs, "--receipt", dualReceiptPath);
+  assert.equal(conflictTrace.receipt.originReplacementProven, false);
+  assert.equal(conflictTrace.pendingVerification, true);
+  assert.match(conflictTrace.receipt.conclusion, /一并待核/);
+  assert.deepEqual(invoke(3, "verify", ...conflictArgs, "--receipt", dualReceiptPath),
+    { valid: false, differences: ["source_not_ready"] });
+
   const supplement = await written("Withdraw", "Cedar", [drop("c", 2, 220)], "Update");
   const next = [...files, supplement].flatMap(({ label, path }) => ["--new-tape", label + "=" + path]);
   const difference = invoke(0, "diff", ...args, ...next);
@@ -102,7 +191,7 @@ try {
   assert.match(invoke(2, "issue", ...args, "--out", join(temp, "partial.json")).error, /incomplete/);
   assert.deepEqual(invoke(3, "verify", ...args, "--receipt", output).differences, ["source_not_ready"]);
 
-  console.log("分块原件、修订撤回、不同期限尾差分配、确认回执及残缺文件拦截通过");
+  console.log("分块原件、双格式兼容与审计回查、修订撤回、不同期限尾差分配、确认回执及残缺文件拦截通过");
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

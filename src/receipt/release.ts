@@ -3,10 +3,14 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { parseTerms, object, fields, type Terms } from "../book/catalog.js";
 import { reconcile, type Book } from "../book/reconcile.js";
+import { buildLineage, type LineageReport } from "../book/lineage.js";
+import { stable } from "../book/stable.js";
 import { sha256, MAX_ROW_BYTES } from "../ingress/delimited.js";
 import { readEnvelope, type Envelope, type SourceSpan } from "../ingress/envelope.js";
 import { allocate, type TrancheAward } from "../auction/allocate.js";
 import { settle, type Settlement } from "../auction/settlement.js";
+
+export { stable } from "../book/stable.js";
 
 export interface TapeInput {
   file: string;
@@ -20,34 +24,18 @@ export interface Review {
   book: Book;
   tranches: TrancheAward[];
   settlement: Settlement;
+  lineage: LineageReport;
   diagnostics: { file: string; faults: Envelope["faults"] }[];
 }
 
 export const MAX_FILES = 256;
-
-export function stable(value: unknown, depth = 0): string {
-  if (depth > 64) {
-    throw new Error("receipt nesting exceeds limit");
-  }
-  if (Array.isArray(value)) {
-    return "[" + value.map(item => stable(item, depth + 1)).join(",") + "]";
-  }
-  if (value !== null && typeof value === "object") {
-    const rows = Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    return "{" + rows.map(([key, child]) => JSON.stringify(key) + ":" + stable(child, depth + 1)).join(",") + "}";
-  }
-  const scalar = JSON.stringify(value);
-  if (scalar === undefined) {
-    throw new Error("receipt has an unsupported value");
-  }
-  return scalar;
-}
 
 export function makeReview(rawTerms: unknown, envelopes: Envelope[]): Review {
   const terms: Terms = parseTerms(rawTerms);
   const book = reconcile(terms, envelopes);
   const tranches = allocate(terms, book);
   const settlement = settle(terms, book, tranches);
+  const lineage = buildLineage(terms.id, envelopes, book, settlement);
   return {
     tender: terms.id,
     termsSha256: sha256(stable(terms)),
@@ -55,6 +43,7 @@ export function makeReview(rawTerms: unknown, envelopes: Envelope[]): Review {
     book,
     tranches,
     settlement,
+    lineage,
     diagnostics: envelopes.filter(entry => entry.faults.length).map(({ file, faults }) => ({ file, faults }))
       .sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0),
   };

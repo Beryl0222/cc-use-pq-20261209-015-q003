@@ -1,5 +1,7 @@
 import type { Dealer, Terms, Tranche } from "./catalog.js";
 import type { Envelope, Operation, SourceSpan } from "../ingress/envelope.js";
+import type { WireFormat } from "../ingress/segments.js";
+import { semanticFingerprint } from "./semantic.js";
 
 export interface ActiveBid {
   dealer: string;
@@ -30,10 +32,17 @@ export interface Book {
     file: string;
     dealer: string | null;
     envelope: string | null;
+    format: WireFormat;
     digest: string;
     bytes: number;
     state: "accepted" | "duplicate" | "incomplete" | "unregistered" | "conflicted";
     records: number;
+    /** Canonical hash of the decoded logical records; null when no header was read. */
+    semanticSha256: string | null;
+    /** Role inside its same-institution/same-envelope representation group. */
+    representation: "primary" | "exact_copy" | "format_copy" | "none";
+    /** Label of the primary representation this row duplicates. */
+    copyOf: string | null;
   }[];
   blocked: boolean;
 }
@@ -60,10 +69,14 @@ function prepare(terms: Terms, envelopes: Envelope[]): { source: Book["envelopes
       file: file.file,
       dealer: file.header?.dealer ?? null,
       envelope: file.header?.envelope ?? null,
+      format: file.format,
       digest: file.digest,
       bytes: file.bytes,
       records: file.records.length,
       state: "incomplete",
+      semanticSha256: file.header ? semanticFingerprint(file) : null,
+      representation: "none",
+      copyOf: null,
     };
     source.push(record);
     if (!file.complete || !file.header) {
@@ -81,16 +94,32 @@ function prepare(terms: Terms, envelopes: Envelope[]): { source: Book["envelopes
   }
   const statuses = new Map(source.map(row => [row.file, row]));
   for (const group of groups.values()) {
-    const primary = group[0];
-    if (group.some(file => file.digest !== primary.digest)) {
+    // Identity is the decoded logical content, so a semicolon original and a
+    // length-segment transcode of the same envelope are one representation set.
+    const classes = new Map<string, Envelope[]>();
+    for (const file of group) {
+      const fingerprint = semanticFingerprint(file);
+      const bucket = classes.get(fingerprint) ?? [];
+      bucket.push(file);
+      classes.set(fingerprint, bucket);
+    }
+    if (classes.size > 1) {
+      // Any genuine logical divergence (including a bid-affecting field) quarantines
+      // every representation of the same institution/envelope: all stay pending.
       for (const file of group) {
         statuses.get(file.file)!.state = "conflicted";
       }
       continue;
     }
+    const ordered = group.slice().sort((a, b) => plainOrder(a.file, b.file));
+    const primary = ordered[0]!;
     statuses.get(primary.file)!.state = "accepted";
-    for (const file of group.slice(1)) {
-      statuses.get(file.file)!.state = "duplicate";
+    statuses.get(primary.file)!.representation = "primary";
+    for (const file of ordered.slice(1)) {
+      const row = statuses.get(file.file)!;
+      row.state = "duplicate";
+      row.copyOf = primary.file;
+      row.representation = file.digest === primary.digest ? "exact_copy" : "format_copy";
     }
     const dealer = dealers.get(primary.header!.dealer)!;
     for (const action of primary.records) {
